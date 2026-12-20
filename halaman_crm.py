@@ -1,4 +1,9 @@
-"""Menu 🤝 Follow Up Donatur (CRM) di Dashboard DMF 2. Logika di crm.py."""
+"""Menu 🤝 CRM Donatur di Dashboard DMF 2: penyajian data donatur (tanpa antrean/tugas harian).
+
+Isi: siapa donatur, sudah TF berapa kali, siapa yang berhenti & dugaan sebabnya, segmen, retensi
+(berapa persen donatur baru TF lagi), donatur ulang per CS / program / nominal pertama, kualitas data RECAP.
+Logika profil & segmen di crm.py (sama dengan Panel DMF).
+"""
 from __future__ import annotations
 
 import datetime as dt
@@ -10,16 +15,16 @@ import streamlit as st
 import crm
 import data_source as ds
 
-MAKS_ANTREAN = 40
-POTENSI_ARTI = "Perkiraan rupiah kalau donatur dihubungi: peluang TF segmennya × rata-rata nominal donatur (VIP ×1,5). Bukan janji."
+POTENSI_ARTI = "Perkiraan rupiah kalau donatur ini TF lagi: peluang TF segmennya × rata-rata nominal donatur (VIP ×1,5). Perkiraan, bukan janji."
+# "Belum di-follow up" dan "Ada alasan dari donatur" butuh catatan CS: tidak ditampilkan di halaman data.
+SEBAB = [k for k in crm.LABEL_SEBAB if k not in ("belum_difollowup", "kata_donatur")]
+BLN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+NOMINAL_BATAS = [0, 20_000, 50_000, 100_000, 250_000, float("inf")]
+NOMINAL_LABEL = ["< 20 rb", "20–50 rb", "50–100 rb", "100–250 rb", "≥ 250 rb"]
 
 
 def _angka(n) -> str:
     return f"{int(round(n)):,}".replace(",", ".")
-
-
-def _rp(n) -> str:
-    return "Rp " + _angka(n)
 
 
 def _persen(a, b) -> str:
@@ -27,111 +32,110 @@ def _persen(a, b) -> str:
 
 
 def _tgl(d: dt.date) -> str:
-    bln = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
-    return f"{d.day} {bln[d.month - 1]} {d.year}"
+    return f"{d.day} {BLN[d.month - 1]} {d.year}"
+
+
+def _bulan(p: pd.Period) -> str:
+    return f"{BLN[p.month - 1]} {p.year}"
+
+
+def _cfg(*kolom):
+    return {c: st.column_config.NumberColumn(format="localized") for c in kolom}
+
+
+def _tabel(rows, cfg=None):
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config=cfg or {})
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _resi(isi_recap: bytes, cs_json: str, garam: str) -> pd.DataFrame:
-    """RECAP → resi per donatur (nama CS diseragamkan lewat alias Kelola CS). Berat: di-cache."""
+def _data(isi_recap: bytes, cs_json: str, garam: str, hari: dt.date):
+    """RECAP → (resi, profil, kualitas data). Berat: di-cache 5 menit."""
     cs = pd.read_json(io.StringIO(cs_json))
     peta = ds.peta_alias(cs)
     resi = crm.baca_recap(isi_recap, ds.angka, garam)
     resi["cs"] = resi["cs"].map(lambda n: peta.get(ds.norm(n), n))
-    return resi
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def _follow_up(isi_fu: bytes | None) -> list:
-    return crm.baca_follow_up(isi_fu)
-
-
-def _profil(isi_recap: bytes, isi_fu: bytes | None, cs_json: str, garam: str, hari: dt.date, baru: tuple):
-    resi = _resi(isi_recap, cs_json, garam)
-    fu = list(_follow_up(isi_fu))
-    # Catatan yang baru disimpan di sesi ini (sheet bisa belum terbaca ulang).
-    ada = {(c.id, c.tanggal, c.hasil) for c in fu}
-    fu += [crm.Catatan(*x) for x in baru if (x[0], x[1], x[3]) not in ada]
-    cs = pd.read_json(io.StringIO(cs_json))
     aktif = set(cs.loc[cs["aktif"], "nama"])
-    return resi, fu, crm.bangun_profil(resi, hari, fu, aktif)
+    profil = crm.bangun_profil(resi, hari, [], aktif)
+    return resi, profil, _kualitas(isi_recap, resi)
+
+
+def _kualitas(isi_recap: bytes, resi: pd.DataFrame) -> dict:
+    mentah = pd.read_excel(io.BytesIO(isi_recap), sheet_name="RECAP", header=0, engine="openpyxl")
+    mentah = mentah[mentah["NAMA CS"].notna() | mentah["NOMOR WA DONATUR"].notna()]
+    nomor = mentah["NOMOR WA DONATUR"].map(crm.kunci_donatur)
+    hasil = {
+        "baris": len(mentah),
+        "nomor_salah": int(nomor.isna().sum()),
+        "nominal_kosong": int((resi["nominal"] <= 0).sum()),
+        "banyak_nama": int(resi.groupby("id")["nama"].nunique().gt(1).sum()),
+        "perdana_salah": None, "gulungan_salah": None,
+    }
+    if "KET NOMOR" in mentah.columns:
+        ket = mentah["KET NOMOR"].fillna("").astype(str).str.strip().str.upper().str.replace("PERRDANA", "PERDANA")
+        tgl = pd.to_datetime(mentah["TANGGAL"], errors="coerce", dayfirst=True)
+        d = pd.DataFrame({"n": nomor, "t": tgl, "ket": ket}).dropna(subset=["n", "t"])
+        pertama = d.groupby("n")["t"].transform("min")
+        hasil["perdana_salah"] = int(((d["ket"] == "PERDANA") & (d["t"] > pertama)).sum())
+        hasil["gulungan_salah"] = int(((d["ket"] == "GULUNGAN") & (d["t"] == pertama)).sum())
+    return hasil
 
 
 def halaman_crm(cs: pd.DataFrame, rahasia, ambil_sheet):
     recap_id = rahasia("SHEET_DONASI_ID")
-    crm_id = rahasia("SHEET_CRM_ID") or rahasia("SHEET_ID")
     if not recap_id:
         st.error("SHEET_DONASI_ID (sheet RECAP) belum diatur di Secrets.")
         return
-    garam = str(rahasia("CRM_SALT") or crm_id or "dmf-2")
+    garam = str(rahasia("CRM_SALT") or rahasia("SHEET_CRM_ID") or rahasia("SHEET_ID") or "dmf-2")
     hari = crm.hari_ini()
-    baru = st.session_state.setdefault("crm_baru", [])
-
     with st.spinner("Membaca donatur dari RECAP…"):
         try:
             isi_recap, _ = ambil_sheet(recap_id)
-            isi_fu, _ = ambil_sheet(crm_id) if crm_id else (None, None)
         except Exception as e:
-            st.error(f"Gagal mengambil sheet: {e}")
+            st.error(f"Gagal mengambil sheet RECAP: {e}")
             return
-        resi, follow_up, semua = _profil(isi_recap, isi_fu, cs.to_json(), garam, hari, tuple(tuple(x) for x in baru))
-
-    # Konfirmasi catat ditahan 30 detik (Streamlit bisa memuat ulang halaman beberapa kali).
-    konf = st.session_state.get("crm_toast")
-    if konf and (dt.datetime.now() - konf[1]).total_seconds() < 30:
-        if not konf[2]:
-            st.toast(konf[0], icon="✅")
-            st.session_state["crm_toast"] = (konf[0], konf[1], True)
-        st.success(konf[0], icon="✅")
-
-    t_fu, t_ringkas = st.tabs(["🤝 Follow Up", "📈 Ringkasan CRM"])
-    with t_fu:
-        _tab_follow_up(semua, resi, follow_up, hari, crm_id, rahasia)
-    with t_ringkas:
-        _tab_ringkasan(semua, resi, follow_up, hari)
-
-
-# =========================================================
-# TAB FOLLOW UP
-# =========================================================
-
-def _tab_follow_up(semua, resi, follow_up, hari, crm_id, rahasia):
-    hitung_cs = pd.Series([p.cs for p in semua]).value_counts()
-    pilihan = ["Semua CS"] + hitung_cs.index.tolist()
-    pilih = st.selectbox("Lihat sebagai CS", pilihan, format_func=lambda c: c if c == "Semua CS" else f"{c} ({hitung_cs[c]} donatur)", key="crm_cs")
-    profil = semua if pilih == "Semua CS" else [p for p in semua if p.cs == pilih]
-    if not profil:
+        resi, semua, kualitas = _data(isi_recap, cs.to_json(), garam, hari)
+    if not semua:
         st.info("Belum ada donatur dengan nomor WA tercatat.")
         return
 
-    ids = {p.id for p in profil}
-    fu_saya = [c for c in follow_up if c.id in ids]
-    n_fu, ok_fu, nom_fu = crm.konversi(fu_saya, resi[resi["id"].isin(ids)], hari - dt.timedelta(days=30), hari)
-    perlu = [p for p in profil if p.perlu_dihubungi]
-    berhenti = [p for p in profil if p.berhenti]
-    ulang = sum(p.jumlah > 1 for p in profil)
+    t1, t2, t3 = st.tabs(["👥 Donatur", "🔁 Retensi", "🧹 Kualitas data"])
+    with t1:
+        _tab_donatur(semua)
+    with t2:
+        _tab_retensi(resi, hari)
+    with t3:
+        _tab_kualitas(kualitas)
 
-    k1, k5, k2, k3, k4 = st.columns(5)
-    k1.metric("Perlu dihubungi", _angka(len(perlu)))
-    k5.metric("Potensi hari ini", crm.rb(sum(p.prioritas for p in perlu)), help=POTENSI_ARTI)
-    k2.metric("Sudah dicatat hari ini", _angka(sum(c.tanggal == hari for c in fu_saya)))
-    k3.metric(f"Donatur ulang (dari {_angka(len(profil))})", _persen(ulang, len(profil)))
-    k4.metric("TF setelah follow up (30 hr)", f"{ok_fu}/{n_fu} · {crm.rb(nom_fu)}" if n_fu else "–")
-    st.caption(
-        "**Potensi** = perkiraan rupiah kalau donatur dihubungi (peluang TF segmennya × rata-rata nominal donatur, VIP ×1,5), bukan janji. "
-        "Urutan antrean = potensi terbesar dulu. Klik **Buka WA** (draf pesan sudah terisi), kirim dari WA kamu, "
-        "lalu **Catat** hasilnya supaya donatur tidak muncul lagi 7 hari. Dashboard tidak mengirim WA."
-    )
+
+# =========================================================
+# TAB DONATUR
+# =========================================================
+
+def _tab_donatur(semua):
+    hitung_cs = pd.Series([p.cs for p in semua]).value_counts()
+    pilih = st.selectbox("CS", ["Semua CS"] + hitung_cs.index.tolist(), key="crm_cs",
+                         format_func=lambda c: c if c == "Semua CS" else f"{c} ({hitung_cs[c]} donatur)")
+    profil = semua if pilih == "Semua CS" else [p for p in semua if p.cs == pilih]
+    berhenti = [p for p in profil if p.berhenti]
+    ulang = [p for p in profil if p.jumlah > 1]
+    total = sum(p.total for p in profil)
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Donatur (nomor unik)", _angka(len(profil)))
+    k2.metric("Total donasi", crm.rb(total))
+    k3.metric(f"Donatur ulang ({_angka(len(ulang))})", _persen(len(ulang), len(profil)))
+    k4.metric("Donasi dari donatur ulang", _persen(sum(p.total for p in ulang), total))
+    k5.metric(f"Sudah berhenti ({_angka(len(berhenti))})", _persen(len(berhenti), len(profil)))
+    st.caption("Donatur = nomor WA unik di RECAP. CS donatur = CS penerima TF terakhirnya. **Potensi** = " + POTENSI_ARTI)
 
     # --- Sudah berhenti TF ---
-    nilai_stop = sum(p.total for p in berhenti)
-    st.markdown(f"#### Sudah berhenti TF · {_angka(len(berhenti))} donatur · nilai dulu {crm.rb(nilai_stop)} · potensi balik {crm.rb(sum(p.prioritas for p in berhenti))}")
+    st.markdown(f"#### Sudah berhenti TF · {_angka(len(berhenti))} donatur · nilai dulu {crm.rb(sum(p.total for p in berhenti))} "
+                f"· potensi balik {crm.rb(sum(p.prioritas for p in berhenti))}")
     st.caption("Berhenti = baru 1x TF dan sudah >30 hari, atau donatur ulang yang lewat 2× jarak TF biasanya. "
-               "Sebab = **dugaan dari data**, kecuali “Ada alasan dari donatur” (catatan CS). Satu donatur bisa punya beberapa sebab.")
-    hit_sebab = {k: sum(any(s[0] == k for s in p.sebab) for p in berhenti) for k in crm.LABEL_SEBAB}
-    opsi_stop = ["semua"] + [k for k, n in hit_sebab.items() if n]
+               "Sebab = dugaan dari data; satu donatur bisa punya beberapa sebab.")
+    hit_sebab = {k: sum(any(s[0] == k for s in p.sebab) for p in berhenti) for k in SEBAB}
     pilih_stop = st.pills(
-        "Sebab berhenti", opsi_stop, key="crm_stop", label_visibility="collapsed",
+        "Sebab berhenti", ["semua"] + [k for k in SEBAB if hit_sebab[k]], key="crm_stop", label_visibility="collapsed",
         format_func=lambda k: f"Semua yang berhenti ({_angka(len(berhenti))})" if k == "semua" else f"{crm.LABEL_SEBAB[k]} ({_angka(hit_sebab[k])})",
     )
 
@@ -147,6 +151,7 @@ def _tab_follow_up(semua, resi, follow_up, hari, crm_id, rahasia):
 
     # --- Berapa kali TF ---
     st.markdown("#### Berapa kali sudah TF")
+
     def _cocok_tf(p, n):
         return p.jumlah_tf >= 5 if n == 5 else p.jumlah_tf == n
     hit_tf = {n: [p for p in profil if _cocok_tf(p, n)] for n in range(1, 6)}
@@ -154,205 +159,183 @@ def _tab_follow_up(semua, resi, follow_up, hari, crm_id, rahasia):
         "TF", list(range(1, 6)), key="crm_tf", label_visibility="collapsed",
         format_func=lambda n: f"{'5x+' if n == 5 else f'{n}x'}: {_angka(len(hit_tf[n]))} donatur · {crm.rb(sum(p.total for p in hit_tf[n]))}",
     )
-    st.caption(f"{_persen(len(hit_tf[1]), len(profil))} donatur baru sekali TF.")
 
     st.divider()
-    if pilih_stop or pilih_seg or pilih_tf:
-        tabel = [p for p in profil
-                 if (not pilih_seg or p.segmen == pilih_seg)
-                 and (not pilih_tf or _cocok_tf(p, pilih_tf))
-                 and (not pilih_stop or (p.berhenti and (pilih_stop == "semua" or any(s[0] == pilih_stop for s in p.sebab))))]
-        judul = []
-        if pilih_stop:
-            judul.append("Sudah berhenti TF" + ("" if pilih_stop == "semua" else f" · {crm.LABEL_SEBAB[pilih_stop]}"))
-        if pilih_seg:
-            judul.append(crm.INFO_SEGMEN[pilih_seg][0])
-        if pilih_tf:
-            judul.append(f"TF {'5x+' if pilih_tf == 5 else f'{pilih_tf}x'}")
-        st.markdown(f"#### {' · '.join(judul)} ({_angka(len(tabel))})")
-        st.caption("Antrean disembunyikan selama ada pilihan di atas. Klik pilihan yang aktif lagi untuk kembali ke antrean.")
-        _tabel_donatur(tabel, hari, bool(pilih_stop), pilih == "Semua CS")
-    else:
-        q = crm.antrean(profil, MAKS_ANTREAN)
-        st.markdown(f"#### Hubungi hari ini ({len(q)}{f' dari {_angka(len(perlu))}' if len(perlu) > len(q) else ''})")
-        if not q:
-            st.success("Antrean hari ini sudah habis. Alhamdulillah 🙏")
-        for p in q:
-            _kartu(p, hari, crm_id, rahasia, pilih == "Semua CS")
-        st.markdown("#### Semua donatur")
-        _tabel_donatur(profil, hari, False, pilih == "Semua CS")
+    tabel = [p for p in profil
+             if (not pilih_seg or p.segmen == pilih_seg)
+             and (not pilih_tf or _cocok_tf(p, pilih_tf))
+             and (not pilih_stop or (p.berhenti and (pilih_stop == "semua" or any(s[0] == pilih_stop for s in p.sebab))))]
+    judul = []
+    if pilih_stop:
+        judul.append("Sudah berhenti TF" + ("" if pilih_stop == "semua" else f" · {crm.LABEL_SEBAB[pilih_stop]}"))
+    if pilih_seg:
+        judul.append(crm.INFO_SEGMEN[pilih_seg][0])
+    if pilih_tf:
+        judul.append(f"TF {'5x+' if pilih_tf == 5 else f'{pilih_tf}x'}")
+    st.markdown(f"#### {' · '.join(judul) or 'Semua donatur'} ({_angka(len(tabel))})")
+    _tabel_donatur(tabel, bool(pilih_stop), pilih == "Semua CS", pilih)
+
+    # --- Ringkasan ---
+    st.markdown("#### Ringkasan per segmen")
+    rows = []
+    for s in crm.URUT_SEGMEN:
+        x = [p for p in profil if p.segmen == s]
+        if not x:
+            continue
+        rows.append({"Segmen": crm.INFO_SEGMEN[s][0], "Arti": crm.INFO_SEGMEN[s][1], "Donatur": len(x),
+                     "Porsi": _persen(len(x), len(profil)), "Total donasi": sum(p.total for p in x), "Potensi": sum(p.prioritas for p in x)})
+    _tabel(rows, _cfg("Total donasi", "Potensi"))
+
+    st.markdown(f"#### Kenapa berhenti TF ({_angka(len(berhenti))} donatur)")
+    rows = []
+    for k in SEBAB:
+        x = [p for p in berhenti if any(s[0] == k for s in p.sebab)]
+        rows.append({"Dugaan sebab": crm.LABEL_SEBAB[k], "Donatur": len(x), "Dari yang berhenti": _persen(len(x), len(berhenti)),
+                     "Nilai donasi dulu": sum(p.total for p in x), "Potensi balik": sum(p.prioritas for p in x)})
+    _tabel(sorted(rows, key=lambda r: -r["Donatur"]), _cfg("Nilai donasi dulu", "Potensi balik"))
+
+    if pilih == "Semua CS":
+        st.markdown("#### Per CS (donatur dari TF terakhir)")
+        rows = []
+        for c in hitung_cs.index:
+            x = [p for p in profil if p.cs == c]
+            rows.append({"CS": c, "Donatur": len(x), "Donatur ulang": _persen(sum(p.jumlah > 1 for p in x), len(x)),
+                         "Total donasi": sum(p.total for p in x), "VIP": sum(p.vip for p in x), "Sudah berhenti": sum(p.berhenti for p in x),
+                         "Potensi balik (berhenti)": sum(p.prioritas for p in x if p.berhenti)})
+        _tabel(rows, _cfg("Total donasi", "Potensi balik (berhenti)"))
 
 
-def _kartu(p: crm.Profil, hari, crm_id, rahasia, tampil_cs: bool):
-    selesai = st.session_state.setdefault("crm_selesai", {}).get(p.id)
-    with st.container(border=True):
-        a, b = st.columns([3, 2])
-        label = crm.INFO_SEGMEN[p.segmen][0]
-        a.markdown(
-            f"**:green-badge[{label}]** {':orange-badge[VIP]' if p.vip else ''} **{p.nama}** · `{crm.nomor_tampil(p.nomor)}`"
-            + (f" · CS {p.cs}" if tampil_cs else "")
-        )
-        b.markdown(f"<div style='text-align:right;color:#7a6f8f'>TF {p.jumlah_tf}x · total {crm.rb(p.total)} · terakhir {_tgl(p.terakhir)}<br><b style='color:#e2387f'>Potensi ±{crm.rb(p.prioritas)}</b></div>", unsafe_allow_html=True)
-        st.caption(p.alasan)
-        if selesai:
-            st.success(f"✓ Tercatat: {selesai}")
-            return
-        teks = crm.pesan(p, hari)
-        c1, c2 = st.columns([1, 4])
-        c1.link_button("💬 Buka WA", crm.tautan_wa(p.nomor, teks), type="primary", width="stretch")
-        with c2.expander("Lihat / salin draf pesan"):
-            st.code(teks, language=None, wrap_lines=True)
-        with st.form(f"fu_{p.id}", border=False):
-            f1, f2, f3 = st.columns([2, 4, 1], vertical_alignment="bottom")
-            hasil = f1.selectbox("Hasil follow up", list(crm.LABEL_HASIL), format_func=crm.LABEL_HASIL.get, index=None, placeholder="Pilih hasil…")
-            catatan = f2.text_input("Catatan (opsional)", max_chars=300, placeholder="mis. alasan donatur")
-            if f3.form_submit_button("Catat", width="stretch"):
-                if not hasil:
-                    st.error("Pilih hasil follow up dulu.")
-                else:
-                    _catat(p, hasil, catatan, crm_id, rahasia)
-
-
-def _catat(p: crm.Profil, hasil: str, catatan: str, crm_id, rahasia):
-    akun = rahasia("gcp_service_account")
-    if not akun or not crm_id:
-        st.error("Akun layanan Google (gcp_service_account) atau SHEET_ID belum diatur, catatan tidak bisa disimpan.")
-        return
-    try:
-        crm.simpan_follow_up(ds._sesi_sheets(dict(akun)), crm_id, p, hasil, catatan.strip(), "Dashboard DMF 2")
-    except Exception as e:
-        st.error(f"Gagal menyimpan ke Google Sheet: {e}")
-        return
-    st.session_state["crm_selesai"][p.id] = crm.LABEL_HASIL[hasil]
-    st.session_state["crm_toast"] = (f"Tercatat: {p.nama} · {crm.LABEL_HASIL[hasil]}. Donatur ini keluar dari antrean selama 7 hari.", dt.datetime.now(), False)
-    st.session_state["crm_baru"].append([p.id, crm.hari_ini(), p.cs, hasil, catatan.strip()])
-    st.rerun()
-
-
-def _tabel_donatur(profil, hari, mode_berhenti: bool, tampil_cs: bool):
+def _tabel_donatur(profil, mode_berhenti: bool, tampil_cs: bool, nama_file: str):
     if not profil:
         st.info("Tidak ada donatur.")
         return
     baris = []
-    for p in sorted(profil, key=lambda p: (-p.prioritas if mode_berhenti else -(p.prioritas if p.perlu_dihubungi else 0), -p.total)):
-        r = {
-            "Donatur": p.nama + (" ⭐" if p.vip else ""),
-            "No. WA": crm.nomor_tampil(p.nomor),
-            "Chat": crm.tautan_wa(p.nomor, crm.pesan(p, hari)),
-        }
+    for p in sorted(profil, key=lambda p: (-p.prioritas, -p.total) if mode_berhenti else (-p.total,)):
+        r = {"Donatur": p.nama + (" ⭐" if p.vip else ""), "No. WA": crm.nomor_tampil(p.nomor)}
         if tampil_cs:
             r["CS"] = p.cs
-        r.update({"Potensi": p.prioritas, "Sudah TF (x)": p.jumlah_tf, "Total": p.total})
+        r.update({"Sudah TF (x)": p.jumlah_tf, "Total": p.total, "Rata-rata": p.rata, "Potensi": p.prioritas})
         if mode_berhenti:
-            r.update({
-                "Berhenti (hari)": p.hari_sejak,
-                "Dugaan sebab (data)": " · ".join(t for k, t in p.sebab if k != "kata_donatur"),
-                "Kata donatur": p.kata_donatur or "",
-                "TF terakhir": _tgl(p.terakhir), "Biasanya tiap (hari)": p.jeda,
-            })
+            r.update({"Berhenti (hari)": p.hari_sejak,
+                      "Dugaan sebab": " · ".join(t for k, t in p.sebab if k in SEBAB),
+                      "TF terakhir": _tgl(p.terakhir), "Biasanya tiap (hari)": p.jeda})
         else:
-            fu = p.fu_terakhir
-            r.update({
-                "Rata-rata": p.rata, "TF pertama": _tgl(p.pertama), "TF terakhir": _tgl(p.terakhir), "Hari lalu": p.hari_sejak,
-                "Biasanya tiap (hari)": p.jeda,
-                "Status": ("Berhenti · " if p.berhenti else "") + crm.INFO_SEGMEN[p.segmen][0],
-                "Program": p.program,
-                "Follow up terakhir": f"{crm.LABEL_HASIL[fu.hasil]} · {_tgl(fu.tanggal)}" if fu else (p.ditahan or ""),
-            })
+            r.update({"TF pertama": _tgl(p.pertama), "TF terakhir": _tgl(p.terakhir), "Hari lalu": p.hari_sejak,
+                      "Biasanya tiap (hari)": p.jeda,
+                      "Status": ("Berhenti · " if p.berhenti else "") + crm.INFO_SEGMEN[p.segmen][0],
+                      "Program": p.program})
         baris.append(r)
     df = pd.DataFrame(baris)
     df["Biasanya tiap (hari)"] = pd.to_numeric(df["Biasanya tiap (hari)"], errors="coerce").astype("Int64")
     st.dataframe(
         df, hide_index=True, width="stretch", height=min(600, 38 + 35 * len(df)),
         column_config={
-            "Chat": st.column_config.LinkColumn("Chat", display_text="Buka WA"),
-            "Total": st.column_config.NumberColumn(format="localized"),
-            "Rata-rata": st.column_config.NumberColumn(format="localized"),
-            "Potensi": st.column_config.NumberColumn("Potensi (Rp)", format="localized", help="Perkiraan rupiah kalau dihubungi: peluang TF segmen × rata-rata nominal (VIP ×1,5)."),
+            **_cfg("Total", "Rata-rata"),
+            "Potensi": st.column_config.NumberColumn("Potensi (Rp)", format="localized", help=POTENSI_ARTI),
             "Biasanya tiap (hari)": st.column_config.NumberColumn(),
         },
     )
+    st.download_button("⬇️ Unduh tabel (CSV)", df.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"donatur-{nama_file.lower().replace(' ', '-')}.csv", mime="text/csv")
 
 
 # =========================================================
-# TAB RINGKASAN
+# TAB RETENSI
 # =========================================================
 
-def _tab_ringkasan(profil, resi, follow_up, hari):
-    if not profil:
-        st.info("Belum ada donatur.")
-        return
-    perlu = [p for p in profil if p.perlu_dihubungi]
-    berhenti = [p for p in profil if p.berhenti]
-    n_fu, ok_fu, nom_fu = crm.konversi(follow_up, resi, hari - dt.timedelta(days=30), hari)
-    k1, k2, k3, k5, k4 = st.columns(5)
-    k5.metric("Potensi hari ini", crm.rb(sum(p.prioritas for p in perlu)), help=POTENSI_ARTI)
-    k1.metric("Donatur (nomor unik)", _angka(len(profil)))
-    k2.metric("Donatur ulang", _persen(sum(p.jumlah > 1 for p in profil), len(profil)))
-    k3.metric("Perlu dihubungi hari ini", _angka(len(perlu)))
-    k4.metric("TF setelah follow up (30 hr)", f"{ok_fu}/{n_fu} · {crm.rb(nom_fu)}" if n_fu else "–")
-    st.caption("**Potensi hari ini** = perkiraan omset kalau antrean hari ini dihubungi. **Potensi kalau dihubungi** = sama, untuk semua donatur di baris itu "
-               "(termasuk yang tidak masuk antrean). Rumus: peluang TF segmen × rata-rata nominal donatur (VIP ×1,5); perkiraan, bukan janji. "
-               "“TF setelah follow up” = donatur yang TF lagi ≤7 hari setelah dicatat CS.")
+def _tab_retensi(resi, hari):
+    r = resi[["id", "tanggal", "nominal", "cs", "program"]].copy()
+    r["tanggal"] = pd.to_datetime(r["tanggal"])
+    g = r.groupby("id")
+    pertama = g.first()  # resi sudah urut tanggal → CS & program TF pertama
+    pertama["tgl1"] = g["tanggal"].min()
+    hari1 = r["tanggal"] == r["id"].map(pertama["tgl1"])
+    pertama["nom1"] = r[hari1].groupby("id")["nominal"].sum()
+    pertama["total"] = g["nominal"].sum()
+    pertama["ulang"] = g["tanggal"].nunique() > 1
+    gap = (r["tanggal"] - r["id"].map(pertama["tgl1"])).dt.days
+    for w in (30, 60, 90):
+        pertama[f"r{w}"] = pertama.index.isin(r.loc[(gap > 0) & (gap <= w), "id"].unique())
+    pertama["umur"] = (pd.Timestamp(hari) - pertama["tgl1"]).dt.days
 
-    angka_cfg = {c: st.column_config.NumberColumn(format="localized") for c in ["Potensi balik (berhenti)", "Potensi hari ini", "Potensi kalau dihubungi", "Total donasi", "Nilai historis", "Potensi hari ini", "Nilai donasi dulu", "Donasi baru", "Donasi kembali", "Nominal setelah FU"]}
+    def _laju(x: pd.DataFrame, w: int) -> str:
+        """% donatur yang TF lagi ≤w hari; hanya donatur yang TF pertamanya sudah ≥w hari lalu (biar adil)."""
+        m = x[x["umur"] >= w]
+        return _persen(int(m[f"r{w}"].sum()), len(m)) if len(m) >= 10 else "belum cukup data"
 
-    st.markdown("#### Berapa kali sudah TF")
+    tua = pertama[pertama["umur"] >= 90]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("TF lagi ≤30 hari", _laju(pertama, 30))
+    k2.metric("TF lagi ≤60 hari", _laju(pertama, 60))
+    k3.metric("TF lagi ≤90 hari", _laju(pertama, 90))
+    k4.metric("Total per donatur (≥90 hr)", crm.rb(tua["total"].mean()) if len(tua) else "–",
+              help="Rata-rata total donasi donatur yang TF pertamanya sudah ≥90 hari lalu.")
+    st.caption("Retensi = dari donatur baru, berapa persen yang TF lagi dalam 30/60/90 hari setelah TF pertama. "
+               "Hanya dihitung untuk donatur yang TF pertamanya sudah cukup lama (≥30/60/90 hari), jadi tiap kolom bisa beda jumlah donaturnya.")
+    if len(tua):
+        kali = f"{tua['total'].mean() / max(tua['nom1'].mean(), 1):.1f}".replace(".", ",")
+        st.caption(f"Donatur ≥90 hari: TF pertama rata-rata {crm.rb(tua['nom1'].mean())}, total sampai sekarang rata-rata "
+                   f"{crm.rb(tua['total'].mean())} ({kali}× TF pertama).")
+
+    def _baris(kunci: dict, x: pd.DataFrame) -> dict:
+        return {**kunci, "Donatur baru": len(x), "TF lagi ≤30 hr": _laju(x, 30), "TF lagi ≤60 hr": _laju(x, 60),
+                "TF lagi ≤90 hr": _laju(x, 90), "Pernah TF ulang": _persen(int(x["ulang"].sum()), len(x)),
+                "Rata-rata TF pertama": round(x["nom1"].mean()), "Rata-rata total": round(x["total"].mean())}
+    cfg = _cfg("Rata-rata TF pertama", "Rata-rata total", "Donasi baru", "Donasi kembali")
+
+    def _urut_ulang(rows):
+        def nilai(b):
+            v = b["TF lagi ≤30 hr"]
+            return -float(v.rstrip("%").replace(",", ".")) if v.endswith("%") else 0.0
+        return sorted(rows, key=nilai)
+
+    st.markdown("#### Per bulan donatur pertama kali TF")
+    _tabel([_baris({"Bulan TF pertama": _bulan(b)}, x) for b, x in pertama.groupby(pertama["tgl1"].dt.to_period("M"))], cfg)
+
+    st.markdown("#### Per CS penerima TF pertama")
+    st.caption("CS mana yang paling banyak menjadikan donatur baru jadi donatur ulang (urut dari TF lagi ≤30 hari). Hanya CS dengan ≥20 donatur baru.")
+    _tabel(_urut_ulang([_baris({"CS": c}, x) for c, x in pertama.groupby("cs") if len(x) >= 20]), cfg)
+
+    st.markdown("#### Per nominal TF pertama")
+    kelas = pd.cut(pertama["nom1"], NOMINAL_BATAS, labels=NOMINAL_LABEL, right=False)
+    _tabel([_baris({"TF pertama": k}, x) for k, x in pertama.groupby(kelas, observed=True)], cfg)
+
+    st.markdown("#### Per program TF pertama")
+    prog = pertama["program"].map(crm.rapikan_program)
+    _tabel(_urut_ulang([_baris({"Program": k}, x) for k, x in pertama.groupby(prog) if len(x) >= 10]), cfg)
+
+    st.markdown("#### Per hari TF pertama")
+    nama_hari = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+    _tabel([_baris({"Hari": nama_hari[k]}, x) for k, x in pertama.groupby(pertama["tgl1"].dt.dayofweek)], cfg)
+
+    st.markdown("#### Per bulan: donasi donatur baru vs donatur kembali")
     rows = []
-    for n in range(1, 6):
-        x = [p for p in profil if (p.jumlah_tf >= 5 if n == 5 else p.jumlah_tf == n)]
-        stop = sum(p.berhenti for p in x)
-        rows.append({"Sudah TF": "5x atau lebih" if n == 5 else f"{n}x", "Donatur": len(x), "Porsi": _persen(len(x), len(profil)),
-                     "Total donasi": sum(p.total for p in x), "Masih aktif": len(x) - stop, "Sudah berhenti": stop,
-                     "Potensi hari ini": sum(p.prioritas for p in x if p.perlu_dihubungi), "Potensi kalau dihubungi": sum(p.prioritas for p in x)})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config=angka_cfg)
+    for b, x in r.assign(baru=hari1).groupby(r["tanggal"].dt.to_period("M")):
+        nb, nk = x.loc[x["baru"], "nominal"].sum(), x.loc[~x["baru"], "nominal"].sum()
+        rows.append({"Bulan": _bulan(b), "Resi donatur baru": int(x["baru"].sum()), "Donasi baru": nb,
+                     "Resi donatur kembali": int((~x["baru"]).sum()), "Donasi kembali": nk, "Porsi kembali": _persen(nk, nb + nk)})
+    _tabel(rows, cfg)
 
-    st.markdown(f"#### Kenapa berhenti TF ({_angka(len(berhenti))} donatur)")
-    rows = []
-    for k, label in crm.LABEL_SEBAB.items():
-        x = [p for p in berhenti if any(s[0] == k for s in p.sebab)]
-        rows.append({"Sebab": label, "Sumber": "Catatan CS saat follow up" if k == "kata_donatur" else "Dugaan dari data",
-                     "Donatur": len(x), "Dari yang berhenti": _persen(len(x), len(berhenti)), "Nilai donasi dulu": sum(p.total for p in x),
-                     "Potensi kalau dihubungi": sum(p.prioritas for p in x)})
-    st.dataframe(pd.DataFrame(rows).sort_values("Donatur", ascending=False), hide_index=True, width="stretch", column_config=angka_cfg)
 
-    st.markdown("#### Segmen")
-    rows = []
-    for s in crm.URUT_SEGMEN:
-        x = [p for p in profil if p.segmen == s]
-        y = [p for p in x if p.perlu_dihubungi]
-        rows.append({"Segmen": crm.INFO_SEGMEN[s][0], "Arti": crm.INFO_SEGMEN[s][1], "Donatur": len(x), "Nilai historis": sum(p.total for p in x),
-                     "Perlu dihubungi": len(y), "Potensi hari ini": sum(p.prioritas for p in y)})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config=angka_cfg)
+# =========================================================
+# TAB KUALITAS DATA
+# =========================================================
 
-    st.markdown("#### Per CS")
-    rows = []
-    d7 = hari - dt.timedelta(days=6)
-    for c in pd.Series([p.cs for p in profil]).value_counts().index:
-        x = [p for p in profil if p.cs == c]
-        ids = {p.id for p in x}
-        fu = [f for f in follow_up if f.id in ids]
-        n, ok, nom = crm.konversi(fu, resi[resi["id"].isin(ids)], hari - dt.timedelta(days=30), hari)
-        rows.append({"CS": c, "Donatur": len(x), "Donatur ulang": _persen(sum(p.jumlah > 1 for p in x), len(x)),
-                     "Perlu dihubungi": sum(p.perlu_dihubungi for p in x), "Potensi hari ini": sum(p.prioritas for p in x if p.perlu_dihubungi),
-                     "Sudah berhenti": sum(p.berhenti for p in x), "Potensi balik (berhenti)": sum(p.prioritas for p in x if p.berhenti),
-                     "Follow up 7 hari": sum(f.tanggal >= d7 for f in fu), "TF setelah FU (30 hr)": ok, "Nominal setelah FU": nom})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config=angka_cfg)
-
-    st.markdown("#### Per bulan: donatur baru vs donatur kembali")
-    kenal: set[str] = set()
-    per: dict[str, dict] = {}
-    for _, r in resi.iterrows():
-        b = r["tanggal"].strftime("%Y-%m")
-        m = per.setdefault(b, {"baru": 0, "nb": 0.0, "ulang": 0, "nu": 0.0})
-        if r["id"] in kenal:
-            m["ulang"] += 1
-            m["nu"] += r["nominal"]
-        else:
-            kenal.add(r["id"])
-            m["baru"] += 1
-            m["nb"] += r["nominal"]
-    bln = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
-    rows = [{"Bulan": f"{bln[int(b[5:]) - 1]} {b[:4]}", "Resi donatur baru": m["baru"], "Donasi baru": m["nb"], "Resi donatur kembali": m["ulang"],
-             "Donasi kembali": m["nu"], "Porsi kembali": _persen(m["nu"], m["nb"] + m["nu"])} for b, m in sorted(per.items())]
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config=angka_cfg)
+def _tab_kualitas(k: dict):
+    st.caption("Kesalahan input di sheet RECAP yang membuat angka donatur meleset. Dashboard hanya membaca, tidak mengubah RECAP.")
+    rows = [
+        {"Masalah": "Nomor WA kosong / tidak valid", "Jumlah": k["nomor_salah"],
+         "Akibat": "Resi tidak terhitung sebagai donatur mana pun."},
+        {"Masalah": "Satu nomor dengan beberapa nama berbeda", "Jumlah": k["banyak_nama"],
+         "Akibat": "Wajar kalau beda sapaan; kalau beda orang, donasinya tergabung jadi satu donatur."},
+        {"Masalah": "Nominal kosong / 0", "Jumlah": k["nominal_kosong"], "Akibat": "Total & rata-rata donatur jadi kecil."},
+    ]
+    if k["perdana_salah"] is not None:
+        rows += [
+            {"Masalah": "KET NOMOR “PERDANA” padahal nomor sudah pernah TF di hari sebelumnya", "Jumlah": k["perdana_salah"],
+             "Akibat": "Resi perdana terhitung lebih banyak → biaya per resi perdana iklan tampak lebih murah dari aslinya."},
+            {"Masalah": "KET NOMOR “GULUNGAN” padahal ini TF pertama nomor itu", "Jumlah": k["gulungan_salah"],
+             "Akibat": "Resi perdana kurang terhitung (atau donatur dulu TF pakai nomor lain)."},
+        ]
+    st.metric("Baris RECAP terbaca", _angka(k["baris"]))
+    _tabel(rows)
