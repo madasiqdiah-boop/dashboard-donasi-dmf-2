@@ -10,7 +10,6 @@ from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 
 import data_source as ds
-import halaman_crm
 import laporan_pdf
 
 load_dotenv()
@@ -913,7 +912,7 @@ if tombol.button("🔄 Muat ulang", width="stretch"):
     st.rerun()
 
 menu = st.segmented_control(
-    "Menu", ["📊 Laporan", "🤝 CRM Donatur", "💳 Topup Iklan", "⚙️ Kelola CS"], default="📊 Laporan",
+    "Menu", ["📊 Laporan", "💳 Topup Iklan", "⚙️ Kelola CS"], default="📊 Laporan",
     label_visibility="collapsed",
 ) or "📊 Laporan"
 
@@ -943,8 +942,6 @@ def laporan_live(mulai, akhir, cs):
 if menu == "📊 Laporan":
     mulai, akhir = pilih_tanggal(waktu_sekarang().date())
     laporan_live(mulai, akhir, cs)
-elif menu == "🤝 CRM Donatur":
-    halaman_crm.halaman_crm(cs, rahasia, ambil_sheet)
 else:
     try:
         data = muat_data(cs)
