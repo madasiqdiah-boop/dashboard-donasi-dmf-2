@@ -505,7 +505,7 @@ FORMAT_KOLOM = {
     "Sisa Iklan": rupiah, "CPR": rupiah, "Donasi Perdana (Rp)": rupiah,
     "Donasi Gulungan (Rp)": rupiah, "Profit / Loss": rupiah, "ROAS": desimal,
     "Closing Rate (%)": desimal, "Total Topup": rupiah,
-    "Bagi Hasil 25%": rupiah, "Total Donasi": rupiah,
+    "Bagi Hasil 25%": rupiah, "Total Donasi": rupiah, "Total Omset (Rp)": rupiah,
 }
 KOLOM_TEKS = ("Nama", "Campaign Hari Ini", "Rekomendasi")
 
@@ -580,6 +580,7 @@ def tab_laporan(df, total):
             "roas": "ROAS",
             "closing_rate": "Closing Rate (%)",
             "donasi_perdana": "Donasi Perdana (Rp)",
+            "total_donasi": "Total Omset (Rp)",
             "donasi_gulungan": "Donasi Gulungan (Rp)",
             "profit": "Profit / Loss",
         },
@@ -592,6 +593,7 @@ def tab_laporan(df, total):
 - **All Resi** = Perdana + Gulungan
 - **ROAS** = Donasi Perdana ÷ Biaya Iklan
 - **Closing Rate** = Perdana ÷ Nomor × 100
+- **Total Omset** = Donasi Perdana + Donasi Gulungan
 - **Profit / Loss** = Donasi Perdana + Donasi Gulungan − Biaya Iklan
 """)
 
